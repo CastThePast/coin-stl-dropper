@@ -14,10 +14,10 @@ APP_DIR = Path(__file__).resolve().parent
 
 st.set_page_config(page_title="Coin STL Dropper", page_icon="🪙", layout="centered")
 st.title("🪙 Coin STL Dropper")
-st.caption("Children's drawings → printable PLA masters → direct sand casting • Engine v4.5")
+st.caption("Children's drawings → printable PLA masters → direct sand casting • Engine v4.6")
 
 st.info(
-    "Prototype default is **44 mm diameter × 4.0 mm body**. **v4.5 detects the guide pair from geometry only — colour is ignored.** "
+    "Prototype default is **44 mm diameter × 4.0 mm body**. **v4.6 registers the two guide rings globally from shape only, rectifies mild camera tilt, and corrects uneven page lighting before reading the drawing.** "
     "The original 35/48 face-zone proportion is preserved automatically, giving an inner design zone of about **32.1 mm**."
 )
 
@@ -160,7 +160,7 @@ if st.button("MAKE STL FILES", type="primary", use_container_width=True, disable
 
     if checks:
         with st.expander("Visual checks — make sure the guide circles were detected correctly"):
-            st.caption("Cyan = detected guide circles. Red tint = artwork that will affect the STL. The inner no-bleed band is deliberately kept clear.")
+            st.caption("Cyan = registered guide rings. Red tint = locally corrected artwork that will affect the STL. The inner no-bleed band is deliberately kept clear.")
             for name, png in checks:
                 st.image(png, caption=name, use_container_width=True)
 
