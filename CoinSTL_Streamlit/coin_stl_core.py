@@ -7,6 +7,7 @@ import struct
 from typing import Tuple
 
 import numpy as np
+import cv2
 from PIL import Image, ImageDraw, ImageFilter, ImageOps
 
 
@@ -93,74 +94,152 @@ def _load_and_resize(image_bytes: bytes, max_px: int) -> Image.Image:
     return img
 
 
+def _blue_excess(arr: np.ndarray) -> np.ndarray:
+    """Return a blue-vs-red/green signal that survives dull phone-camera colour."""
+    a = arr.astype(np.float32)
+    r, g, b = a[..., 0], a[..., 1], a[..., 2]
+    return b - 0.5 * (r + g)
+
+
 def _blue_mask(arr: np.ndarray) -> np.ndarray:
+    # Printed blue often photographs as a very unsaturated blue-grey.  The old
+    # fixed threshold required b-r > 32 and could therefore see only fragments
+    # of the guide circles, shifting the detected centre.  Blue-excess is much
+    # more tolerant while still rejecting black/grey artwork.
     a = arr.astype(np.int16)
     r, g, b = a[..., 0], a[..., 1], a[..., 2]
-    # Tuned for the saturated blue template guides but tolerant of phone-camera exposure.
-    return (
-        (b > 105)
-        & ((b - r) > 32)
-        & ((b - g) > 8)
-        & (b > (r * 1.10))
+    excess2 = 2 * b - r - g
+    return (b > 70) & (excess2 > 16) & ((b - r) > 6) & ((b - g) > 3)
+
+
+def _ring_support(signal: np.ndarray, cx: float, cy: float, radius: float) -> float:
+    """Mean blue-excess signal sampled around a candidate circle."""
+    h, w = signal.shape
+    ang = np.linspace(0.0, 2.0 * np.pi, 360, endpoint=False)
+    xs = np.rint(cx + radius * np.cos(ang)).astype(np.int32)
+    ys = np.rint(cy + radius * np.sin(ang)).astype(np.int32)
+    ok = (xs >= 0) & (xs < w) & (ys >= 0) & (ys < h)
+    if ok.sum() < 180:
+        return 0.0
+    return float(np.mean(signal[ys[ok], xs[ok]]))
+
+
+def _detect_guides_hough(img: Image.Image) -> GuideGeometry | None:
+    """Detect the two printed guide circles by shape, not by saturated colour.
+
+    We run Hough detection on a blue-excess image.  Black artwork therefore
+    contributes almost nothing, while even washed-out printed blue still leaves
+    a useful signal.  The known 35/48 radius ratio is used to select the correct
+    concentric pair.
+    """
+    arr = np.asarray(img, dtype=np.uint8)
+    excess = _blue_excess(arr)
+
+    # Convert the subtle colour difference into a high-contrast 8-bit image.
+    # Subtracting a low percentile makes the method tolerant of a cool/blue cast
+    # across the whole photograph.
+    baseline = float(np.percentile(excess, 60.0))
+    hi = float(np.percentile(excess, 99.7))
+    span = max(6.0, hi - baseline)
+    signal = np.clip((excess - baseline) * (255.0 / span), 0.0, 255.0).astype(np.uint8)
+
+    h0, w0 = signal.shape
+    scale = min(1.0, 1000.0 / max(h0, w0))
+    if scale < 1.0:
+        small = cv2.resize(signal, (round(w0 * scale), round(h0 * scale)), interpolation=cv2.INTER_AREA)
+    else:
+        small = signal
+
+    small = cv2.GaussianBlur(small, (5, 5), 1.2)
+    hs, ws = small.shape
+    md = min(hs, ws)
+    target_ratio = INNER_ZONE_RATIO
+    best = None
+
+    # A few progressively more permissive passes are more reliable than one
+    # extremely permissive Hough call.
+    for p2 in (42, 34, 28, 23):
+        circles = cv2.HoughCircles(
+            small, cv2.HOUGH_GRADIENT, dp=1.15,
+            minDist=max(18, int(md * 0.055)),
+            param1=70, param2=p2,
+            minRadius=max(20, int(md * 0.16)),
+            maxRadius=max(30, int(md * 0.49)),
+        )
+        if circles is None:
+            continue
+        c = circles[0].astype(np.float64)
+        # Hough can return many near-duplicates.  Limit pair search to strongest
+        # initial candidates to keep processing quick on Streamlit Cloud.
+        c = c[:80]
+        for i in range(len(c)):
+            for j in range(i + 1, len(c)):
+                a, b = c[i], c[j]
+                inner, outer = (a, b) if a[2] < b[2] else (b, a)
+                ratio = inner[2] / max(outer[2], 1e-6)
+                if not (0.64 <= ratio <= 0.82):
+                    continue
+                dc = math.hypot(inner[0] - outer[0], inner[1] - outer[1])
+                centre_frac = dc / max(outer[2], 1e-6)
+                if centre_frac > 0.11:
+                    continue
+
+                # Prefer the expected ratio, genuinely concentric circles, and
+                # circles with blue signal along their circumferences.
+                support = _ring_support(small, inner[0], inner[1], inner[2]) + _ring_support(small, outer[0], outer[1], outer[2])
+                score = 9.0 * abs(ratio - target_ratio) + 5.0 * centre_frac - 0.0022 * support
+                if best is None or score < best[0]:
+                    best = (score, inner.copy(), outer.copy())
+        if best is not None and best[0] < 0.42:
+            break
+
+    if best is None:
+        return None
+
+    _, inner, outer = best
+    # The two rings should share a centre; radius-weighted averaging slightly
+    # favours the more accurately located outer guide.
+    cx_s = (inner[0] * inner[2] + outer[0] * outer[2]) / (inner[2] + outer[2])
+    cy_s = (inner[1] * inner[2] + outer[1] * outer[2]) / (inner[2] + outer[2])
+    inv = 1.0 / scale
+    return GuideGeometry(
+        cx=float(cx_s * inv), cy=float(cy_s * inv),
+        inner_r=float(inner[2] * inv), outer_r=float(outer[2] * inv),
     )
 
 
-def _two_radial_peaks(distances: np.ndarray) -> Tuple[float, float]:
-    if distances.size < 300:
-        raise ValueError("Not enough blue guide pixels were detected. Use the supplied template and photograph the whole pair of blue circles.")
-
-    max_r = max(10.0, float(np.percentile(distances, 99.8)))
-    bin_w = 1.5
-    bins = max(32, int(max_r / bin_w) + 2)
-    hist, edges = np.histogram(distances, bins=bins, range=(0, bins * bin_w))
-    kernel = np.array([1, 2, 3, 4, 3, 2, 1], dtype=np.float64)
-    smooth = np.convolve(hist.astype(np.float64), kernel / kernel.sum(), mode="same")
-
-    candidates = np.argsort(smooth)[::-1]
-    chosen = []
-    min_sep_bins = max(8, int(0.12 * bins))
-    for idx in candidates:
-        if edges[idx] < max_r * 0.35:
-            continue
-        if all(abs(int(idx) - int(c)) >= min_sep_bins for c in chosen):
-            chosen.append(int(idx))
-        if len(chosen) == 2:
-            break
-
-    if len(chosen) != 2:
-        raise ValueError("I could not separate the two blue guide circles. Try a straighter photo with the whole template visible.")
-
-    radii = sorted([(edges[i] + edges[i + 1]) * 0.5 for i in chosen])
-    inner_r, outer_r = radii
-    ratio = inner_r / outer_r
-    if not (0.55 <= ratio <= 0.88):
-        raise ValueError(f"The detected guide circles do not look concentric enough (ratio {ratio:.2f}). Retake the photo more square-on.")
-    return inner_r, outer_r
-
-
-def _detect_guides(img: Image.Image) -> GuideGeometry:
+def _detect_guides_colour_fallback(img: Image.Image) -> GuideGeometry:
+    """Fallback for unusually clean scans where colour segmentation is enough."""
     arr = np.asarray(img)
     blue = _blue_mask(arr)
     ys, xs = np.nonzero(blue)
     if len(xs) < 300:
-        raise ValueError("Blue guide circles were not found. Use the supplied A4 template and draw in black ink/marker.")
+        raise ValueError(
+            "Guide circles were not found. Use the supplied template, include the whole outer circle, "
+            "and photograph it reasonably square-on."
+        )
 
-    # Two complete concentric circles have the same centroid. Median is robust to small marks/noise.
-    cx = float(np.median(xs))
-    cy = float(np.median(ys))
-    d = np.sqrt((xs - cx) ** 2 + (ys - cy) ** 2)
-    inner_r, outer_r = _two_radial_peaks(d)
-
-    # Re-estimate centre from blue pixels near either detected ring; this rejects any stray blue pixels.
-    near = (np.abs(d - inner_r) < 5.0) | (np.abs(d - outer_r) < 5.0)
-    if near.sum() > 150:
-        cx = float(np.mean(xs[near]))
-        cy = float(np.mean(ys[near]))
-        d2 = np.sqrt((xs - cx) ** 2 + (ys - cy) ** 2)
-        inner_r, outer_r = _two_radial_peaks(d2)
-
+    # Bounding-box centre is much safer than the old median/mean centroid: an
+    # incomplete circle has a biased centroid, but its opposite extrema still
+    # locate the centre well.  Robust percentiles reject isolated blue noise.
+    x0, x1 = np.percentile(xs, [0.4, 99.6])
+    y0, y1 = np.percentile(ys, [0.4, 99.6])
+    cx = float((x0 + x1) * 0.5)
+    cy = float((y0 + y1) * 0.5)
+    outer_r = float(0.25 * ((x1 - x0) + (y1 - y0)))
+    inner_r = outer_r * INNER_ZONE_RATIO
+    if outer_r < 40:
+        raise ValueError("The guide circles were detected too small. Photograph more of the template at a higher resolution.")
     return GuideGeometry(cx=cx, cy=cy, inner_r=inner_r, outer_r=outer_r)
 
+
+def _detect_guides(img: Image.Image) -> GuideGeometry:
+    guides = _detect_guides_hough(img)
+    if guides is not None:
+        ratio = guides.inner_r / guides.outer_r
+        if 0.64 <= ratio <= 0.82:
+            return guides
+    return _detect_guides_colour_fallback(img)
 
 def _prepare_artwork(image_bytes: bytes, settings: CoinSettings) -> PreparedArtwork:
     settings.validate()

@@ -14,10 +14,10 @@ APP_DIR = Path(__file__).resolve().parent
 
 st.set_page_config(page_title="Coin STL Dropper", page_icon="🪙", layout="centered")
 st.title("🪙 Coin STL Dropper")
-st.caption("Children's drawings → printable PLA masters → direct sand casting")
+st.caption("Children's drawings → printable PLA masters → direct sand casting • Engine v4.4")
 
 st.info(
-    "Prototype default is now **44 mm diameter × 4.0 mm body**. "
+    "Prototype default is **44 mm diameter × 4.0 mm body**. **v4.4 fixes guide-circle drift in ordinary phone photos.** "
     "The original 35/48 face-zone proportion is preserved automatically, giving an inner design zone of about **32.1 mm**."
 )
 
