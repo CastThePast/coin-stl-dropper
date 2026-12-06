@@ -14,10 +14,10 @@ APP_DIR = Path(__file__).resolve().parent
 
 st.set_page_config(page_title="Coin STL Dropper", page_icon="🪙", layout="centered")
 st.title("🪙 Coin STL Dropper")
-st.caption("Children's drawings → printable PLA masters → direct sand casting • Engine v4.4")
+st.caption("Children's drawings → printable PLA masters → direct sand casting • Engine v4.5")
 
 st.info(
-    "Prototype default is **44 mm diameter × 4.0 mm body**. **v4.4 fixes guide-circle drift in ordinary phone photos.** "
+    "Prototype default is **44 mm diameter × 4.0 mm body**. **v4.5 detects the guide pair from geometry only — colour is ignored.** "
     "The original 35/48 face-zone proportion is preserved automatically, giving an inner design zone of about **32.1 mm**."
 )
 
@@ -45,7 +45,7 @@ with col2:
 
 st.subheader("Drop the class images here")
 uploads = st.file_uploader(
-    "Photograph/scan the supplied template. Use black pencil/pen/marker; keep both blue guide circles visible.",
+    "Photograph/scan the supplied template. Use black pencil/pen/marker; keep both printed guide circles visible.",
     type=["jpg", "jpeg", "png"],
     accept_multiple_files=True,
 )
@@ -159,8 +159,8 @@ if st.button("MAKE STL FILES", type="primary", use_container_width=True, disable
     )
 
     if checks:
-        with st.expander("Visual checks — make sure the blue circles were detected correctly"):
-            st.caption("Blue = detected guide circles. Red tint = artwork that will affect the STL. The inner no-bleed band is deliberately kept clear.")
+        with st.expander("Visual checks — make sure the guide circles were detected correctly"):
+            st.caption("Cyan = detected guide circles. Red tint = artwork that will affect the STL. The inner no-bleed band is deliberately kept clear.")
             for name, png in checks:
                 st.image(png, caption=name, use_container_width=True)
 

@@ -94,152 +94,197 @@ def _load_and_resize(image_bytes: bytes, max_px: int) -> Image.Image:
     return img
 
 
-def _blue_excess(arr: np.ndarray) -> np.ndarray:
-    """Return a blue-vs-red/green signal that survives dull phone-camera colour."""
-    a = arr.astype(np.float32)
-    r, g, b = a[..., 0], a[..., 1], a[..., 2]
-    return b - 0.5 * (r + g)
+def _ring_edge_score(distance_to_edge: np.ndarray, cx: float, cy: float, radius: float) -> float:
+    """Score how continuously a candidate circle follows image edges.
 
-
-def _blue_mask(arr: np.ndarray) -> np.ndarray:
-    # Printed blue often photographs as a very unsaturated blue-grey.  The old
-    # fixed threshold required b-r > 32 and could therefore see only fragments
-    # of the guide circles, shifting the detected centre.  Blue-excess is much
-    # more tolerant while still rejecting black/grey artwork.
-    a = arr.astype(np.int16)
-    r, g, b = a[..., 0], a[..., 1], a[..., 2]
-    excess2 = 2 * b - r - g
-    return (b > 70) & (excess2 > 16) & ((b - r) > 6) & ((b - g) > 3)
-
-
-def _ring_support(signal: np.ndarray, cx: float, cy: float, radius: float) -> float:
-    """Mean blue-excess signal sampled around a candidate circle."""
-    h, w = signal.shape
-    ang = np.linspace(0.0, 2.0 * np.pi, 360, endpoint=False)
+    This deliberately uses grayscale edge geometry only.  It does not inspect
+    hue, saturation, or any other colour information.  A true printed guide
+    should produce edge support around most of its circumference; ordinary
+    artwork tends to produce only short arcs.
+    """
+    h, w = distance_to_edge.shape
+    ang = np.linspace(0.0, 2.0 * np.pi, 720, endpoint=False)
     xs = np.rint(cx + radius * np.cos(ang)).astype(np.int32)
     ys = np.rint(cy + radius * np.sin(ang)).astype(np.int32)
     ok = (xs >= 0) & (xs < w) & (ys >= 0) & (ys < h)
-    if ok.sum() < 180:
-        return 0.0
-    return float(np.mean(signal[ys[ok], xs[ok]]))
+    if ok.mean() < 0.90:
+        return -1.0
+
+    d = distance_to_edge[ys[ok], xs[ok]]
+    # 2.6 px on the downscaled working image is tolerant of antialiasing,
+    # camera blur and the double edge of a printed line.
+    band = 2.6
+    coverage = float(np.mean(d <= band))
+    closeness = float(np.mean(np.exp(-(d * d) / (2.0 * band * band))))
+    return 0.62 * coverage + 0.38 * closeness
 
 
-def _detect_guides_hough(img: Image.Image) -> GuideGeometry | None:
-    """Detect the two printed guide circles by shape, not by saturated colour.
+def _paired_guide_score(distance_to_edge: np.ndarray, cx: float, cy: float, outer_r: float) -> float:
+    """Score the *known* pair of concentric template circles.
 
-    We run Hough detection on a blue-excess image.  Black artwork therefore
-    contributes almost nothing, while even washed-out printed blue still leaves
-    a useful signal.  The known 35/48 radius ratio is used to select the correct
-    concentric pair.
+    The inner guide is never detected independently.  Its radius is forced to
+    the template's exact 35/48 ratio and its centre is forced to match the
+    outer guide.  This is the key v4.5 change: unrelated circles/arcs cannot be
+    combined into a false guide pair.
     """
-    arr = np.asarray(img, dtype=np.uint8)
-    excess = _blue_excess(arr)
-
-    # Convert the subtle colour difference into a high-contrast 8-bit image.
-    # Subtracting a low percentile makes the method tolerant of a cool/blue cast
-    # across the whole photograph.
-    baseline = float(np.percentile(excess, 60.0))
-    hi = float(np.percentile(excess, 99.7))
-    span = max(6.0, hi - baseline)
-    signal = np.clip((excess - baseline) * (255.0 / span), 0.0, 255.0).astype(np.uint8)
-
-    h0, w0 = signal.shape
-    scale = min(1.0, 1000.0 / max(h0, w0))
-    if scale < 1.0:
-        small = cv2.resize(signal, (round(w0 * scale), round(h0 * scale)), interpolation=cv2.INTER_AREA)
-    else:
-        small = signal
-
-    small = cv2.GaussianBlur(small, (5, 5), 1.2)
-    hs, ws = small.shape
-    md = min(hs, ws)
-    target_ratio = INNER_ZONE_RATIO
-    best = None
-
-    # A few progressively more permissive passes are more reliable than one
-    # extremely permissive Hough call.
-    for p2 in (42, 34, 28, 23):
-        circles = cv2.HoughCircles(
-            small, cv2.HOUGH_GRADIENT, dp=1.15,
-            minDist=max(18, int(md * 0.055)),
-            param1=70, param2=p2,
-            minRadius=max(20, int(md * 0.16)),
-            maxRadius=max(30, int(md * 0.49)),
-        )
-        if circles is None:
-            continue
-        c = circles[0].astype(np.float64)
-        # Hough can return many near-duplicates.  Limit pair search to strongest
-        # initial candidates to keep processing quick on Streamlit Cloud.
-        c = c[:80]
-        for i in range(len(c)):
-            for j in range(i + 1, len(c)):
-                a, b = c[i], c[j]
-                inner, outer = (a, b) if a[2] < b[2] else (b, a)
-                ratio = inner[2] / max(outer[2], 1e-6)
-                if not (0.64 <= ratio <= 0.82):
-                    continue
-                dc = math.hypot(inner[0] - outer[0], inner[1] - outer[1])
-                centre_frac = dc / max(outer[2], 1e-6)
-                if centre_frac > 0.11:
-                    continue
-
-                # Prefer the expected ratio, genuinely concentric circles, and
-                # circles with blue signal along their circumferences.
-                support = _ring_support(small, inner[0], inner[1], inner[2]) + _ring_support(small, outer[0], outer[1], outer[2])
-                score = 9.0 * abs(ratio - target_ratio) + 5.0 * centre_frac - 0.0022 * support
-                if best is None or score < best[0]:
-                    best = (score, inner.copy(), outer.copy())
-        if best is not None and best[0] < 0.42:
-            break
-
-    if best is None:
-        return None
-
-    _, inner, outer = best
-    # The two rings should share a centre; radius-weighted averaging slightly
-    # favours the more accurately located outer guide.
-    cx_s = (inner[0] * inner[2] + outer[0] * outer[2]) / (inner[2] + outer[2])
-    cy_s = (inner[1] * inner[2] + outer[1] * outer[2]) / (inner[2] + outer[2])
-    inv = 1.0 / scale
-    return GuideGeometry(
-        cx=float(cx_s * inv), cy=float(cy_s * inv),
-        inner_r=float(inner[2] * inv), outer_r=float(outer[2] * inv),
-    )
+    if outer_r <= 0:
+        return -1.0
+    s_outer = _ring_edge_score(distance_to_edge, cx, cy, outer_r)
+    s_inner = _ring_edge_score(distance_to_edge, cx, cy, outer_r * INNER_ZONE_RATIO)
+    if s_outer < 0 or s_inner < 0:
+        return -1.0
+    # Reward both total support and, especially, the weaker of the two rings.
+    # A single excellent circle plus a poor second circle should lose.
+    return s_outer + s_inner + 0.75 * min(s_outer, s_inner)
 
 
-def _detect_guides_colour_fallback(img: Image.Image) -> GuideGeometry:
-    """Fallback for unusually clean scans where colour segmentation is enough."""
-    arr = np.asarray(img)
-    blue = _blue_mask(arr)
-    ys, xs = np.nonzero(blue)
-    if len(xs) < 300:
-        raise ValueError(
-            "Guide circles were not found. Use the supplied template, include the whole outer circle, "
-            "and photograph it reasonably square-on."
-        )
-
-    # Bounding-box centre is much safer than the old median/mean centroid: an
-    # incomplete circle has a biased centroid, but its opposite extrema still
-    # locate the centre well.  Robust percentiles reject isolated blue noise.
-    x0, x1 = np.percentile(xs, [0.4, 99.6])
-    y0, y1 = np.percentile(ys, [0.4, 99.6])
-    cx = float((x0 + x1) * 0.5)
-    cy = float((y0 + y1) * 0.5)
-    outer_r = float(0.25 * ((x1 - x0) + (y1 - y0)))
-    inner_r = outer_r * INNER_ZONE_RATIO
-    if outer_r < 40:
-        raise ValueError("The guide circles were detected too small. Photograph more of the template at a higher resolution.")
-    return GuideGeometry(cx=cx, cy=cy, inner_r=inner_r, outer_r=outer_r)
+def _refine_circle(distance_to_edge: np.ndarray, cx: float, cy: float, radius: float) -> Tuple[float, float, float, float]:
+    """Small deterministic local search around a Hough proposal."""
+    best = (_paired_guide_score(distance_to_edge, cx, cy, radius), cx, cy, radius)
+    for step in (8.0, 4.0, 2.0, 1.0):
+        improved = True
+        while improved:
+            improved = False
+            base = best
+            for dx in (-step, 0.0, step):
+                for dy in (-step, 0.0, step):
+                    for dr in (-step, 0.0, step):
+                        if dx == dy == dr == 0.0:
+                            continue
+                        cand_r = base[3] + dr
+                        if cand_r <= 10:
+                            continue
+                        score = _paired_guide_score(distance_to_edge, base[1] + dx, base[2] + dy, cand_r)
+                        if score > best[0] + 1e-6:
+                            best = (score, base[1] + dx, base[2] + dy, cand_r)
+                            improved = True
+            # Prevent pathological wandering on noisy images.
+            if math.hypot(best[1] - cx, best[2] - cy) > max(30.0, radius * 0.08):
+                best = base
+                break
+    return best
 
 
 def _detect_guides(img: Image.Image) -> GuideGeometry:
-    guides = _detect_guides_hough(img)
-    if guides is not None:
-        ratio = guides.inner_r / guides.outer_r
-        if 0.64 <= ratio <= 0.82:
-            return guides
-    return _detect_guides_colour_fallback(img)
+    """Detect the template guides from shape alone (v4.5).
+
+    Pipeline:
+      1. grayscale + local contrast normalization;
+      2. Canny edge map;
+      3. Hough proposals for a large outer circle;
+      4. score each proposal against TWO concentric circles at the fixed 35/48
+         radius ratio;
+      5. locally refine the best proposal.
+
+    No colour threshold is used anywhere in guide detection.
+    """
+    arr = np.asarray(img.convert("RGB"), dtype=np.uint8)
+    gray0 = cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY)
+
+    h0, w0 = gray0.shape
+    scale = min(1.0, 1000.0 / max(h0, w0))
+    if scale < 1.0:
+        gray = cv2.resize(gray0, (max(1, round(w0 * scale)), max(1, round(h0 * scale))), interpolation=cv2.INTER_AREA)
+    else:
+        gray = gray0.copy()
+
+    # CLAHE pulls faint printed guides out of uneven phone-photo lighting while
+    # staying completely colour agnostic.
+    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+    norm = clahe.apply(gray)
+    blur = cv2.GaussianBlur(norm, (5, 5), 1.25)
+    edges = cv2.Canny(blur, 38, 112)
+
+    # Distance from every pixel to the nearest edge.  This lets the scoring
+    # tolerate a few pixels of camera blur / Hough imprecision.
+    distance_to_edge = cv2.distanceTransform(255 - edges, cv2.DIST_L2, 3)
+    hs, ws = gray.shape
+    md = min(hs, ws)
+
+    proposals = []
+    # We only ask Hough for plausible OUTER guides.  The inner guide is inferred
+    # from the exact template ratio and then checked by the paired score.
+    for p2 in (72, 60, 50, 42, 34):
+        circles = cv2.HoughCircles(
+            blur,
+            cv2.HOUGH_GRADIENT,
+            dp=1.20,
+            minDist=max(24, int(md * 0.055)),
+            param1=105,
+            param2=p2,
+            minRadius=max(30, int(md * 0.285)),
+            maxRadius=max(40, int(md * 0.495)),
+        )
+        if circles is None:
+            continue
+        for c in circles[0][:120]:
+            proposals.append((float(c[0]), float(c[1]), float(c[2])))
+        if len(proposals) >= 20:
+            break
+
+    # Geometry-only fallbacks in case Hough is unusually conservative.  These
+    # are merely starting proposals; the fixed two-ring score decides whether
+    # they are credible.
+    if len(proposals) < 8:
+        cx0, cy0 = ws * 0.5, hs * 0.5
+        for frac in (0.34, 0.38, 0.42, 0.46, 0.485):
+            r = md * frac
+            for dx in (-0.06 * ws, 0.0, 0.06 * ws):
+                for dy in (-0.06 * hs, 0.0, 0.06 * hs):
+                    proposals.append((cx0 + dx, cy0 + dy, r))
+
+    if not proposals:
+        raise ValueError(
+            "Guide circles were not found. Include the whole pair of printed circles and photograph the sheet reasonably square-on."
+        )
+
+    # Remove near-duplicate proposals cheaply, then score the known concentric
+    # pair.  A false artwork arc can score one circle, but not both at the exact
+    # template ratio over most of 360 degrees.
+    uniq = []
+    for cx, cy, r in proposals:
+        if r < md * 0.28:
+            continue
+        if any(abs(cx-u[0]) < 7 and abs(cy-u[1]) < 7 and abs(r-u[2]) < 7 for u in uniq):
+            continue
+        uniq.append((cx, cy, r))
+
+    ranked = []
+    for cx, cy, r in uniq:
+        score = _paired_guide_score(distance_to_edge, cx, cy, r)
+        if score >= 0:
+            ranked.append((score, cx, cy, r))
+    ranked.sort(reverse=True, key=lambda x: x[0])
+
+    if not ranked:
+        raise ValueError(
+            "I could not find the two concentric guide circles. Keep both complete circles in frame and try a straighter photo."
+        )
+
+    # Refine only the strongest few proposals; this is fast enough for batches
+    # and avoids a noisy Hough candidate winning by accident.
+    best = (-1.0, 0.0, 0.0, 0.0)
+    for score, cx, cy, r in ranked[:6]:
+        cand = _refine_circle(distance_to_edge, cx, cy, r)
+        if cand[0] > best[0]:
+            best = cand
+
+    score, cx, cy, outer_r = best
+    # On clean photos a true pair is normally much higher than this.  Refusing a
+    # dubious photo is safer than silently shifting a pupil's design.
+    if score < 1.05:
+        raise ValueError(
+            "The guide-circle geometry is ambiguous. Please photograph the whole template more square-on; the app has refused to guess rather than shift the design."
+        )
+
+    inv = 1.0 / scale
+    outer_full = float(outer_r * inv)
+    return GuideGeometry(
+        cx=float(cx * inv),
+        cy=float(cy * inv),
+        inner_r=float(outer_full * INNER_ZONE_RATIO),
+        outer_r=outer_full,
+    )
 
 def _prepare_artwork(image_bytes: bytes, settings: CoinSettings) -> PreparedArtwork:
     settings.validate()
@@ -249,11 +294,11 @@ def _prepare_artwork(image_bytes: bytes, settings: CoinSettings) -> PreparedArtw
 
     guides = _detect_guides(img)
     arr = np.asarray(img).astype(np.float32)
-    blue = _blue_mask(arr.astype(np.uint8))
 
     gray = 0.299 * arr[..., 0] + 0.587 * arr[..., 1] + 0.114 * arr[..., 2]
-    # Only dark, non-blue marks count as artwork. This removes the printed guide rings.
-    ink = ((gray < settings.black_threshold) & (~blue)).astype(np.uint8) * 255
+    # Artwork extraction is also colour-agnostic.  Printed guide lines are
+    # removed geometrically by the protected bands around the known circles.
+    ink = (gray < settings.black_threshold).astype(np.uint8) * 255
     ink_img = Image.fromarray(ink, mode="L")
 
     # Strengthen thin pencil/marker strokes slightly, but keep it intentionally modest.
